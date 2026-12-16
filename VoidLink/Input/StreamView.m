@@ -35,7 +35,7 @@
 #if TARGET_OS_TV
 @interface StreamView() <X1KitMouseDelegate, UITextFieldDelegate>
 #else
-@interface StreamView() <X1KitMouseDelegate, UITextFieldDelegate, UIPointerInteractionDelegate, InputAccessoryBarDelegate>
+@interface StreamView() <X1KitMouseDelegate, UITextFieldDelegate, UIPointerInteractionDelegate, UIGestureRecognizerDelegate, InputAccessoryBarDelegate>
 #endif
 @property (weak, nonatomic) StreamFrameViewController* streamFrameVC;
 #if !TARGET_OS_TV
@@ -88,6 +88,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     NSDictionary<NSString *, NSNumber *> *dictCodes;
 #if !TARGET_OS_TV
     CustomTapGestureRecognizer *keyboardToggleRecognizer;
+    UIPinchGestureRecognizer *trackpadPinchRecognizer;
+    CGPoint lastViewportPoint;
+    BOOL hasViewportPoint;
 #endif
     UIPanGestureRecognizer *discreteMouseWheelRecognizer;
     UIPanGestureRecognizer *continuousMouseWheelRecognizer;
@@ -263,6 +266,11 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         continuousMouseWheelRecognizer.allowedScrollTypesMask = UIScrollTypeMaskContinuous;
         continuousMouseWheelRecognizer.allowedTouchTypes = @[@(UITouchTypeIndirectPointer)];
         [self addGestureRecognizer:continuousMouseWheelRecognizer];
+
+        trackpadPinchRecognizer = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(trackpadPinched:)];
+        trackpadPinchRecognizer.delegate = self;
+        [self addGestureRecognizer:trackpadPinchRecognizer];
+        hasViewportPoint = NO;
         
         isPencilHovering = false;
     }
@@ -1713,7 +1721,7 @@ static CGFloat previousRollAngle = 0;
             UITouch *touch = [touches anyObject];
             if (touch.type == UITouchTypeIndirectPointer) {
                 if (@available(iOS 14.0, *)) {
-                    if ([GCMouse current] != nil) {
+                    if ([GCMouse current] != nil && localMousePointerMode == MousePointerModeCaptured) {
                         // We'll handle this with GCMouse. Do nothing here.
                         return;
                     }
@@ -1929,7 +1937,69 @@ static CGFloat previousRollAngle = 0;
 }
 
 #if !TARGET_OS_TV
+- (nullable RelativeTouchHandler *)trackpadViewportHandler {
+    if (![sessionTouchHandler isKindOfClass:[RelativeTouchHandler class]]) return nil;
+    RelativeTouchHandler *handler = (RelativeTouchHandler *)sessionTouchHandler;
+    return handler.canHandleTrackpadViewportZoom ? handler : nil;
+}
+
+- (BOOL)moveCursorByDelta:(CGPoint)delta {
+    RelativeTouchHandler *handler = self.trackpadViewportHandler;
+    if (!handler) return NO;
+    // Captured mouse counts are host pixels. moveCursorBy: expects unzoomed video points.
+    StreamConfiguration *config = self.streamFrameVC.streamConfig;
+    CGSize videoSize = [self getVideoAreaSize];
+    if (config.width <= 0 || config.height <= 0 || videoSize.width <= 0 || videoSize.height <= 0) return NO;
+    [handler moveCursorByDelta:CGPointMake(delta.x * videoSize.width / config.width,
+                                          delta.y * videoSize.height / config.height)];
+    return YES;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveEvent:(UIEvent *)event API_AVAILABLE(ios(13.4)) {
+    if (gestureRecognizer != trackpadPinchRecognizer) return YES;
+    return event.type == UIEventTypeTransform && self.trackpadViewportHandler != nil;
+}
+
+- (void)trackpadPinched:(UIPinchGestureRecognizer *)gesture {
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan:
+            gesture.scale = 1.0;
+            break;
+        case UIGestureRecognizerStateChanged:
+            if ([self.trackpadViewportHandler applyTrackpadPinchWithRatio:gesture.scale]) {
+                gesture.scale = 1.0;
+            }
+            break;
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+            [self.trackpadViewportHandler endTrackpadPinch];
+            break;
+        default:
+            break;
+    }
+}
+
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse {
+    RelativeTouchHandler *handler = isMouse ? self.trackpadViewportHandler : nil;
+    if (handler && [self.superview isKindOfClass:[UIScrollView class]]) {
+        // Hover and drag share a viewport point unaffected by scrolling the stream underneath it.
+        UIScrollView *scrollView = (UIScrollView *)self.superview;
+        CGPoint point = [self convertPoint:location toView:scrollView.superview];
+        point.x -= scrollView.frame.origin.x;
+        point.y -= scrollView.frame.origin.y;
+        BOOL zoomed = handler.isZoomed;
+        if (zoomed && hasViewportPoint && fabs(point.x - lastViewportPoint.x) < 0.01 &&
+            fabs(point.y - lastViewportPoint.y) < 0.01) return;
+        lastViewportPoint = point;
+        hasViewportPoint = YES;
+        if (zoomed && [handler updateFreePointerAtViewportPoint:point]) {
+            // Force the first 1x event even if it matches the pre-zoom position.
+            lastMouseX = lastMouseY = -1;
+            return;
+        }
+    } else if (isMouse) {
+        hasViewportPoint = NO;
+    }
     CGPoint normalizedLocation = [self adjustCoordinatesForVideoArea:location];
     CGSize videoSize = [self getVideoAreaSize];
     
@@ -1941,7 +2011,7 @@ static CGFloat previousRollAngle = 0;
     // any time the user presses a modifier key, which can result in errant
     // mouse motion when using a Citrix X1 mouse.
     if (normalizedLocation.x != lastMouseX || normalizedLocation.y != lastMouseY || !isMouse) {
-        if (lastMouseX != 0 || lastMouseY != 0 || !isMouse) {
+        if (lastMouseX != 0 || lastMouseY != 0 || !isMouse || handler) {
             LiSendMousePositionEvent(normalizedLocation.x, normalizedLocation.y, videoSize.width, videoSize.height);
         }
         
@@ -1956,7 +2026,8 @@ static CGFloat previousRollAngle = 0;
                        regionForRequest:(UIPointerRegionRequest *)request
                           defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4)) {
     if (@available(iOS 14.0, *)) {
-        if ([GCMouse current] != nil && localMousePointerMode == 0) {
+        if ([GCMouse current] != nil && localMousePointerMode == MousePointerModeCaptured) {
+            hasViewportPoint = NO;
             // We'll handle this with GCMouse. Do nothing here.
             return nil;
         }
@@ -1970,17 +2041,18 @@ static CGFloat previousRollAngle = 0;
     
     // Move the cursor on the host if no buttons are pressed.
     // Motion with buttons pressed in handled in touchesMoved:
-    if (lastMouseButtonMask == 0) {
-        dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.001 * NSEC_PER_SEC));
-        dispatch_after(delayTime, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0), ^{
-            if(!self->isPencilHovering) {
-                [self updateCursorLocation:request.location isMouse:YES];
-            }
-        });
+    if (lastMouseButtonMask == 0 && !isPencilHovering) {
+        [self updateCursorLocation:request.location isMouse:YES];
     }
     
     // The pointer interaction should cover the video region only
     return [UIPointerRegion regionWithRect:CGRectMake(videoOrigin.x, videoOrigin.y, videoSize.width, videoSize.height) identifier:nil];
+}
+
+- (void)pointerInteraction:(UIPointerInteraction *)interaction
+            willExitRegion:(UIPointerRegion *)region
+                  animator:(id<UIPointerInteractionAnimating>)animator API_AVAILABLE(ios(13.4)) {
+    hasViewportPoint = NO;
 }
 
 - (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region  API_AVAILABLE(ios(13.4)) {

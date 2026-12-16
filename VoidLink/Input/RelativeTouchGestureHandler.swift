@@ -227,7 +227,7 @@ import UIKit
     private var cursorLocationInitialized = false
     /// Point kept centered while the keyboard is open before the cursor has been moved (the cursor isn't tracked yet).
     private var keyboardAnchor: CGPoint?
-    /// Last content offset set by followCursor; restored if UIKit scrolls the view while the keyboard is open.
+    /// Last requested viewport offset; restored if UIKit scrolls the view while the keyboard is open.
     private var appliedContentOffset: CGPoint?
 
     /// Sub-unit remainder carried between relative mouse move events.
@@ -244,10 +244,6 @@ import UIKit
         return max(scrollView.zoomScale, 0.0001)
     }
 
-    @objc var zoomScale: CGFloat {
-        return currentZoomScale
-    }
-
     /// True while viewport zoom is selected in touchpad mode and the stream is zoomed in.
     @objc var isZoomed: Bool {
         return canZoomViewport && currentZoomScale > 1.001
@@ -255,6 +251,10 @@ import UIKit
 
     private var canZoomViewport: Bool {
         touchMode == .relative && pinchGestureMode == .zoomViewport
+    }
+
+    @objc var canHandleTrackpadViewportZoom: Bool {
+        canZoomViewport && scrollView != nil
     }
 
     /// Keep the keyboard-covered area clear without adding safe-area insets.
@@ -296,8 +296,46 @@ import UIKit
 
     // MARK: - Cursor output
 
+    @objc(updateFreePointerAtViewportPoint:) func updateFreePointer(at viewportPoint: CGPoint) -> Bool {
+        guard isZoomed, let scrollView = scrollView else { return false }
+        let rect = videoRect
+        guard rect.width > 0, rect.height > 0 else { return false }
+        let viewport = usableViewport
+        let scale = currentZoomScale
+
+        func mapAxis(_ point: CGFloat, visible: CGFloat, origin: CGFloat, length: CGFloat)
+            -> (video: CGFloat, offset: CGFloat) {
+            let start = origin * scale
+            let overflow = length * scale - visible
+            if overflow > 0 {
+                let video = min(max(point / visible, 0), 1) * length
+                let offset = (origin + video) * scale - point
+                return (video, min(max(offset, start), start + overflow))
+            }
+            // Center the letterboxed axis and pin the cursor to the video inside the bars.
+            let offset = start + overflow / 2
+            let video = (point + offset) / scale - origin
+            return (min(max(video, 0), length), offset)
+        }
+
+        let x = mapAxis(viewportPoint.x, visible: viewport.width, origin: rect.minX, length: rect.width)
+        let y = mapAxis(viewportPoint.y, visible: viewport.height, origin: rect.minY, length: rect.height)
+        Self.zoomViewportUsedInStreamView = streamView
+        keyboardAnchor = nil
+        cursorLocationInitialized = true
+        absoluteRemainder = .zero
+        let offset = CGPoint(x: x.offset, y: y.offset)
+        appliedContentOffset = offset
+        let current = scrollView.contentOffset
+        if abs(current.x - offset.x) > 0.01 || abs(current.y - offset.y) > 0.01 {
+            scrollView.contentOffset = offset
+        }
+        sendAbsoluteCursorPosition(CGPoint(x: rect.minX + x.video, y: rect.minY + y.video))
+        return true
+    }
+
     /// Applies a cursor delta with sensitivity and device/mode velocity multipliers already applied.
-    @objc func moveCursor(by delta: CGVector) {
+    @objc(moveCursorBy:) func moveCursor(by delta: CGVector) {
         let streamDelta = CGVector(dx: delta.dx, dy: delta.dy)
         if canZoomViewport {
             Self.zoomViewportUsedInStreamView = streamView
@@ -408,20 +446,26 @@ import UIKit
     // MARK: - Pinch
 
     /// Applies a pinch step. `ratio` is the current finger distance divided by the previous one.
-    @objc func applyPinch(ratio: CGFloat) {
+    /// Return true to consume the ratio, including motion pushing past a zoom limit.
+    @discardableResult
+    @objc(applyPinchWithRatio:) func applyPinch(ratio: CGFloat) -> Bool {
         guard canZoomViewport, let streamView = streamView, let scrollView = scrollView,
-              ratio.isFinite, ratio > 0 else { return }
+              ratio.isFinite, ratio > 0 else { return false }
 
         let oldScale = currentZoomScale
         let sensitivity = max(pinchSensitivity, 0.05)
         let maxScale = min(RelativeTouchGestureHandler.maximumZoomScale, scrollView.maximumZoomScale)
         var newScale = oldScale * pow(ratio, sensitivity)
         newScale = min(max(newScale, 1.0), maxScale)
-        guard abs(newScale - oldScale) > 0.0001 else { return }
+        if (oldScale <= 1 && ratio <= 1) || (oldScale >= maxScale && ratio >= 1) {
+            return true
+        }
+        guard abs(newScale - oldScale) > 0.0001 || newScale == maxScale else { return false }
 
         if newScale <= 1.001 {
+            guard oldScale > 1 else { return false }
             endZoom()
-            return
+            return currentZoomScale != oldScale
         }
 
         // Initialize the library cursor before choosing the zoom anchor.
@@ -454,6 +498,7 @@ import UIKit
         // Update this first so keyboard scroll protection accepts the anchored offset.
         appliedContentOffset = offset
         scrollView.contentOffset = offset
+        return currentZoomScale != oldScale
     }
 
     /// Returns the viewport to 1x. Cursor output continues to follow the selected pinch mode.

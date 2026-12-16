@@ -10,6 +10,7 @@
 #import "AppDelegate.h"
 #import "TemporaryHost.h"
 #import "TemporaryApp.h"
+#import "Plot.h"
 #import "VoidLink-Swift.h"
 
 #include <Limelight.h>
@@ -112,6 +113,30 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
 #endif
     
     return self;
+}
+
+- (BOOL)canHandleTrackpadViewportZoom {
+    return currentSettings.renderingBackend.intValue != RENDER_METAL && gestureHandler.canHandleTrackpadViewportZoom;
+}
+
+- (BOOL)isZoomed {
+    return gestureHandler.isZoomed;
+}
+
+- (BOOL)updateFreePointerAtViewportPoint:(CGPoint)viewportPoint {
+    return [gestureHandler updateFreePointerAtViewportPoint:viewportPoint];
+}
+
+- (BOOL)applyTrackpadPinchWithRatio:(CGFloat)ratio {
+    return [gestureHandler applyPinchWithRatio:ratio];
+}
+
+- (void)endTrackpadPinch {
+    if (!gestureHandler.isZoomed) [gestureHandler endZoom];
+}
+
+- (void)moveCursorByDelta:(CGPoint)delta {
+    [gestureHandler moveCursorBy:CGVectorMake(delta.x, delta.y)];
 }
 
 // Touch locations are taken from the unzoomed top layer view, so they stay in screen space while the stream view is zoomed or panned.
