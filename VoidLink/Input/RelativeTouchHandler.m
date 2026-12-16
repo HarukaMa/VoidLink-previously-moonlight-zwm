@@ -127,6 +127,10 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
     return [gestureHandler updateFreePointerAtViewportPoint:viewportPoint];
 }
 
+- (void)stopFreePointerEdgePan {
+    [gestureHandler stopFreePointerEdgePan];
+}
+
 - (BOOL)applyTrackpadPinchWithRatio:(CGFloat)ratio {
     return [gestureHandler applyPinchWithRatio:ratio];
 }

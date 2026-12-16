@@ -89,6 +89,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 #if !TARGET_OS_TV
     CustomTapGestureRecognizer *keyboardToggleRecognizer;
     UIPinchGestureRecognizer *trackpadPinchRecognizer;
+    CGFloat lastTrackpadPinchScale;
     CGPoint lastViewportPoint;
     BOOL hasViewportPoint;
 #endif
@@ -177,6 +178,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     settings = [[[DataManager alloc] init] getSettings];
     
     localMousePointerMode = streamConfig.localMousePointerMode;
+#if !TARGET_OS_TV
+    if (localMousePointerMode == MousePointerModeCaptured) [self stopFreePointerEdgePan];
+#endif
     
     keysDown = [[NSMutableSet alloc] init];
     keyInputField = [IMEHelper makeInputField];
@@ -1722,6 +1726,7 @@ static CGFloat previousRollAngle = 0;
             if (touch.type == UITouchTypeIndirectPointer) {
                 if (@available(iOS 14.0, *)) {
                     if ([GCMouse current] != nil && localMousePointerMode == MousePointerModeCaptured) {
+                        [self stopFreePointerEdgePan];
                         // We'll handle this with GCMouse. Do nothing here.
                         return;
                     }
@@ -1963,15 +1968,19 @@ static CGFloat previousRollAngle = 0;
 - (void)trackpadPinched:(UIPinchGestureRecognizer *)gesture {
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
-            gesture.scale = 1.0;
+            lastTrackpadPinchScale = (isfinite(gesture.scale) && gesture.scale > 0) ? gesture.scale : 1.0;
             break;
         case UIGestureRecognizerStateChanged:
-            if ([self.trackpadViewportHandler applyTrackpadPinchWithRatio:gesture.scale]) {
-                gesture.scale = 1.0;
+            if (isfinite(gesture.scale) && gesture.scale > 0 && lastTrackpadPinchScale > 0) {
+                CGFloat ratio = gesture.scale / lastTrackpadPinchScale;
+                if ([self.trackpadViewportHandler applyTrackpadPinchWithRatio:ratio]) {
+                    lastTrackpadPinchScale = gesture.scale;
+                }
             }
             break;
         case UIGestureRecognizerStateEnded:
         case UIGestureRecognizerStateCancelled:
+            lastTrackpadPinchScale = 1.0;
             [self.trackpadViewportHandler endTrackpadPinch];
             break;
         default:
@@ -2027,7 +2036,7 @@ static CGFloat previousRollAngle = 0;
                           defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4)) {
     if (@available(iOS 14.0, *)) {
         if ([GCMouse current] != nil && localMousePointerMode == MousePointerModeCaptured) {
-            hasViewportPoint = NO;
+            [self stopFreePointerEdgePan];
             // We'll handle this with GCMouse. Do nothing here.
             return nil;
         }
@@ -2052,7 +2061,12 @@ static CGFloat previousRollAngle = 0;
 - (void)pointerInteraction:(UIPointerInteraction *)interaction
             willExitRegion:(UIPointerRegion *)region
                   animator:(id<UIPointerInteractionAnimating>)animator API_AVAILABLE(ios(13.4)) {
+    [self stopFreePointerEdgePan];
+}
+
+- (void)stopFreePointerEdgePan {
     hasViewportPoint = NO;
+    [self.trackpadViewportHandler stopFreePointerEdgePan];
 }
 
 - (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region  API_AVAILABLE(ios(13.4)) {

@@ -48,6 +48,7 @@ import UIKit
     }
 
     deinit {
+        stopFreePointerEdgePan()
         inertialScrollTimer?.clean()
         if ctrlDown {
             LiSendKeyboardEvent(CommandManager.keyboardButtonMappings["CTRL"]!, CChar(KEY_ACTION_UP), 0)
@@ -296,42 +297,101 @@ import UIKit
 
     // MARK: - Cursor output
 
-    @objc(updateFreePointerAtViewportPoint:) func updateFreePointer(at viewportPoint: CGPoint) -> Bool {
-        guard isZoomed, let scrollView = scrollView else { return false }
-        let rect = videoRect
-        guard rect.width > 0, rect.height > 0 else { return false }
-        let viewport = usableViewport
-        let scale = currentZoomScale
+    private final class DisplayLinkProxy: NSObject {
+        weak var target: RelativeTouchGestureHandler?
 
-        func mapAxis(_ point: CGFloat, visible: CGFloat, origin: CGFloat, length: CGFloat)
-            -> (video: CGFloat, offset: CGFloat) {
-            let start = origin * scale
-            let overflow = length * scale - visible
-            if overflow > 0 {
-                let video = min(max(point / visible, 0), 1) * length
-                let offset = (origin + video) * scale - point
-                return (video, min(max(offset, start), start + overflow))
-            }
-            // Center the letterboxed axis and pin the cursor to the video inside the bars.
-            let offset = start + overflow / 2
-            let video = (point + offset) / scale - origin
-            return (min(max(video, 0), length), offset)
+        @objc func tick(_ link: CADisplayLink) {
+            target?.edgePanTick(link)
         }
+    }
 
-        let x = mapAxis(viewportPoint.x, visible: viewport.width, origin: rect.minX, length: rect.width)
-        let y = mapAxis(viewportPoint.y, visible: viewport.height, origin: rect.minY, length: rect.height)
+    private var freePointerViewportPoint: CGPoint?
+    private var edgePanDisplayLink: CADisplayLink?
+    private var lastEdgePanTimestamp: CFTimeInterval = 0
+
+    @objc func stopFreePointerEdgePan() {
+        edgePanDisplayLink?.invalidate()
+        edgePanDisplayLink = nil
+        lastEdgePanTimestamp = 0
+        freePointerViewportPoint = nil
+    }
+
+    @objc(updateFreePointerAtViewportPoint:) func updateFreePointer(at viewportPoint: CGPoint) -> Bool {
+        guard isZoomed, let scrollView = scrollView, !videoRect.isEmpty else {
+            stopFreePointerEdgePan()
+            return false
+        }
+        freePointerViewportPoint = viewportPoint
         Self.zoomViewportUsedInStreamView = streamView
         keyboardAnchor = nil
         cursorLocationInitialized = true
         absoluteRemainder = .zero
-        let offset = CGPoint(x: x.offset, y: y.offset)
-        appliedContentOffset = offset
-        let current = scrollView.contentOffset
-        if abs(current.x - offset.x) > 0.01 || abs(current.y - offset.y) > 0.01 {
-            scrollView.contentOffset = offset
+        sendFreePointerPosition(viewportPoint, in: scrollView)
+
+        if edgePanOffset(for: viewportPoint, in: scrollView, dt: 0) == nil {
+            stopFreePointerEdgePan()
+        } else if edgePanDisplayLink == nil {
+            let proxy = DisplayLinkProxy()
+            proxy.target = self
+            let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+            edgePanDisplayLink = link
+            link.add(to: .main, forMode: .common)
         }
-        sendAbsoluteCursorPosition(CGPoint(x: rect.minX + x.video, y: rect.minY + y.video))
         return true
+    }
+
+    private func sendFreePointerPosition(_ point: CGPoint, in scrollView: UIScrollView) {
+        let offset = scrollView.contentOffset
+        let scale = scrollView.zoomScale
+        let location = CGPoint(x: (point.x + offset.x) / scale, y: (point.y + offset.y) / scale)
+        sendAbsoluteCursorPosition(clampToVideoRect(location))
+    }
+
+    // A zero-duration step tests whether either axis can pan without moving the viewport.
+    private func edgePanOffset(for point: CGPoint, in scrollView: UIScrollView, dt: CGFloat) -> CGPoint? {
+        let viewport = usableViewport
+        let margin = min(64, min(viewport.width, viewport.height) * 0.15)
+        let maxSpeed: CGFloat = 1000
+        let rect = videoRect
+        let scale = scrollView.zoomScale
+        let current = scrollView.contentOffset
+
+        func step(_ position: CGFloat, offset: CGFloat, visible: CGFloat,
+                  start: CGFloat, end: CGFloat) -> CGFloat? {
+            let lower = start * scale
+            let upper = end * scale - visible
+            guard upper > lower else { return nil }
+            let velocity: CGFloat
+            if position < margin && offset > lower + 0.5 {
+                let depth = min((margin - position) / margin, 1)
+                velocity = -depth * depth * maxSpeed
+            } else if position > visible - margin && offset < upper - 0.5 {
+                let depth = min((position - (visible - margin)) / margin, 1)
+                velocity = depth * depth * maxSpeed
+            } else {
+                return nil
+            }
+            return min(max(offset + velocity * dt, lower), upper)
+        }
+
+        let x = step(point.x, offset: current.x, visible: viewport.width, start: rect.minX, end: rect.maxX)
+        let y = step(point.y, offset: current.y, visible: viewport.height, start: rect.minY, end: rect.maxY)
+        guard x != nil || y != nil else { return nil }
+        return CGPoint(x: x ?? current.x, y: y ?? current.y)
+    }
+
+    @objc private func edgePanTick(_ link: CADisplayLink) {
+        let dt = lastEdgePanTimestamp == 0 ? 0 : min(max(link.timestamp - lastEdgePanTimestamp, 0), 0.05)
+        lastEdgePanTimestamp = link.timestamp
+        guard isZoomed, let scrollView = scrollView, let point = freePointerViewportPoint,
+              let offset = edgePanOffset(for: point, in: scrollView, dt: CGFloat(dt)) else {
+            stopFreePointerEdgePan()
+            return
+        }
+        guard dt > 0 else { return }
+        appliedContentOffset = offset
+        scrollView.contentOffset = offset
+        sendFreePointerPosition(point, in: scrollView)
     }
 
     /// Applies a cursor delta with sensitivity and device/mode velocity multipliers already applied.
@@ -503,6 +563,7 @@ import UIKit
 
     /// Returns the viewport to 1x. Cursor output continues to follow the selected pinch mode.
     @objc func endZoom() {
+        stopFreePointerEdgePan()
         let keyboardOpen = RelativeTouchGestureHandler.keyboardOcclusion > 0
         if !keyboardOpen {
             cursorLocationInitialized = false
