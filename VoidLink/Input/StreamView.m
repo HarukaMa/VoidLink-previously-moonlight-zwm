@@ -1645,7 +1645,7 @@ static CGFloat previousRollAngle = 0;
     if (@available(iOS 13.4, *)) {
         for (UITouch *touch in touches) {
             if (touch.type != UITouchTypeIndirectPointer) continue;
-            if (localMousePointerMode == MousePointerModeVisible) {
+            if (localMousePointerMode != MousePointerModeCaptured) {
                 // UIKit keeps the original target through a drag, even over another view.
                 if (buttonAction == BUTTON_ACTION_PRESS && touch.view != self) return YES;
             }
@@ -1984,11 +1984,11 @@ static CGFloat previousRollAngle = 0;
                 CGFloat ratio = gesture.scale / lastTrackpadPinchScale;
                 RelativeTouchHandler *handler = self.trackpadViewportHandler;
                 if (!handler) break;
-                BOOL visible = localMousePointerMode == MousePointerModeVisible;
+                BOOL freePointer = localMousePointerMode != MousePointerModeCaptured;
                 CGPoint point = CGPointZero;
-                if (visible && ![self getViewportPoint:&point forTrackpadPinch:gesture]) break;
-                if ([handler applyTrackpadPinchWithRatio:ratio viewportPoint:point syncFreePointer:visible]) {
-                    if (visible) {
+                if (freePointer && ![self getViewportPoint:&point forTrackpadPinch:gesture]) break;
+                if ([handler applyTrackpadPinchWithRatio:ratio viewportPoint:point syncFreePointer:freePointer]) {
+                    if (freePointer) {
                         lastViewportPoint = point;
                         hasViewportPoint = YES;
                         lastMouseX = lastMouseY = -1;
