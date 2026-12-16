@@ -2090,24 +2090,32 @@ static CGFloat previousRollAngle = 0;
             return;
     }
     
-    CGPoint currentScrollTranslation = [gesture translationInView:self];
-    const short translationMultiplier = 120 * 20; // WHEEL_DELTA * 20
-    
-    {
-        short translationDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / self.bounds.size.height) * translationMultiplier;
-        if(settings.reverseMouseWheelDirection) translationDeltaY = - translationDeltaY;
+    UIView *referenceView = self.superview ?: self;
+    CGPoint currentScrollTranslation = [gesture translationInView:referenceView];
+    const double translationMultiplier = 120.0 * 20.0; // WHEEL_DELTA * 20
+    const double scrollSensitivity = settings.scrollSensitivity ? settings.scrollSensitivity.doubleValue : 1.0;
+    const CGFloat refHeight = self.bounds.size.height > 0 ? self.bounds.size.height : referenceView.bounds.size.height;
+    const CGFloat refWidth = self.bounds.size.width > 0 ? self.bounds.size.width : referenceView.bounds.size.width;
+
+    if (refHeight > 0) {
+        double rawDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / refHeight) * translationMultiplier * scrollSensitivity;
+        if (settings.reverseMouseWheelDirection) rawDeltaY = -rawDeltaY;
+        rawDeltaY = fmax(-32767.0, fmin(32767.0, rawDeltaY));
+        short translationDeltaY = (short)rawDeltaY;
         if (translationDeltaY != 0) {
             LiSendHighResScrollEvent(translationDeltaY);
-            lastScrollTranslation = currentScrollTranslation;
+            lastScrollTranslation.y = currentScrollTranslation.y;
         }
     }
 
-    {
-        short translationDeltaX = ((currentScrollTranslation.x - lastScrollTranslation.x) / self.bounds.size.width) * translationMultiplier;
+    if (refWidth > 0) {
+        double rawDeltaX = ((currentScrollTranslation.x - lastScrollTranslation.x) / refWidth) * translationMultiplier * scrollSensitivity;
+        // Direction is reversed from vertical scrolling
+        double hScrollDelta = fmax(-32767.0, fmin(32767.0, -rawDeltaX));
+        short translationDeltaX = (short)hScrollDelta;
         if (translationDeltaX != 0) {
-            // Direction is reversed from vertical scrolling
-            LiSendHighResHScrollEvent(-translationDeltaX);
-            lastScrollTranslation = currentScrollTranslation;
+            LiSendHighResHScrollEvent(translationDeltaX);
+            lastScrollTranslation.x = currentScrollTranslation.x;
         }
     }
 }
