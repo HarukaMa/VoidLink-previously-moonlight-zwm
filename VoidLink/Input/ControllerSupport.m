@@ -88,6 +88,9 @@ static __weak ControllerSupport *VLSharedControllerSupport = nil;
     int _gyroMode;
     CGFloat _gyroSensitivity;
     bool _captureMouse;
+#if !TARGET_OS_TV
+    BOOL _visibleMouse;
+#endif
     
     bool _controllerGyroSwitchEnabled;
     bool _gyroEnabledFlag; // bool flag for both DS4 gyro & VL motion control
@@ -1623,7 +1626,13 @@ double rc_expo(double x, double expo) {
 }
 
 -(void)setMouseCaptureEnabled:(BOOL)enabled {
+#if !TARGET_OS_TV
+    BOOL visible = _streamConfig.localMousePointerMode == MousePointerModeVisible;
+    if (_captureMouse == enabled && _visibleMouse == visible) return;
+    _visibleMouse = visible;
+#else
     if (_captureMouse == enabled) return;
+#endif
     _captureMouse = enabled;
     accumulatedDeltaX = accumulatedDeltaY = 0;
     if (@available(iOS 14.0, tvOS 14.0, *)) {
@@ -1635,6 +1644,11 @@ double rc_expo(double x, double expo) {
 
 -(void) registerMouseCallbacks:(GCMouse*) mouse API_AVAILABLE(ios(14.0)) {
 #if !TARGET_OS_TV
+    // Global button callbacks bypass UIKit hit-testing, including the keyboard's own window.
+    if (_visibleMouse) {
+        [self unregisterMouseCallbacks:mouse];
+        return;
+    }
     // Serialize movement and all button transitions without a second queue hop.
     mouse.handlerQueue = dispatch_get_main_queue();
 #endif
@@ -2079,6 +2093,9 @@ double rc_expo(double x, double expo) {
 #endif
     
     _captureMouse = (streamConfig.localMousePointerMode == 0);
+#if !TARGET_OS_TV
+    _visibleMouse = streamConfig.localMousePointerMode == MousePointerModeVisible;
+#endif
     if (@available(iOS 14.0, tvOS 14.0, *)) {
             for (GCMouse* mouse in [GCMouse mice]) {
                 [self registerMouseCallbacks:mouse];

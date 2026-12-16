@@ -90,6 +90,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     CustomTapGestureRecognizer *keyboardToggleRecognizer;
     UIPinchGestureRecognizer *trackpadPinchRecognizer;
     CGFloat lastTrackpadPinchScale;
+    double scrollRemainderX;
+    double scrollRemainderY;
     CGPoint lastViewportPoint;
     BOOL hasViewportPoint;
 #endif
@@ -252,10 +254,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         Log(LOG_I, @"Setting manual on-screen controls level: %d", (int)level);
         [_onScreenControls setLevel:level];
     }
-    // It would be nice to just use GCMouse on iOS 14+ and the older API on iOS 13
-    // but unfortunately that isn't possible today. GCMouse doesn't recognize many
-    // mice correctly, but UIKit does. We will register for both and ignore UIKit
-    // events if a GCMouse is connected.
+    // UIKit owns visible pointer buttons and handles mice GCMouse doesn't recognize.
     if (@available(iOS 13.4, *)) {
         [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
         
@@ -309,6 +308,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     (void)profile;
 #else
     if ([sessionTouchHandler isKindOfClass:[RelativeTouchHandler class]]) {
+        hasViewportPoint = NO;
+        lastTrackpadPinchScale = 0;
         [(RelativeTouchHandler*)sessionTouchHandler reset];
     }
     touchMode = profile.touchMode;
@@ -358,9 +359,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 #endif
 }
 
-// Touchpad mode with Pinch Gesture set to Zoom opens the keyboard where the cursor is: it opens immediately and,
-// instead of moving the stream view's frame, the zoom handler pans the (possibly zoomed) view so the cursor stays
-// centered in the area above the keyboard.
+// Touchpad Zoom pans vertically to reveal the cursor without moving the stream view's frame.
 - (BOOL)cursorKeyboardModeActive {
 #if TARGET_OS_TV
     return NO;
@@ -385,6 +384,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         if (![accessoryView isKindOfClass:[InputAccessoryBar class]] || !accessoryView.window) return 0;
         InputAccessoryBar* bar = (InputAccessoryBar*)accessoryView;
         CGRect barInContainer = [bar convertRect:bar.bounds toCoordinateSpace:container];
+        if (!CGRectIntersectsRect(barInContainer, scrollFrame)) return 0;
         CGFloat visibleTop = CGRectGetMinY(barInContainer) + bar.visibleContentTopInset;
         if (visibleTop <= CGRectGetMinY(scrollFrame) || visibleTop >= CGRectGetMaxY(scrollFrame) - 1) return 0;
         return CGRectGetMaxY(scrollFrame) - visibleTop;
@@ -397,7 +397,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     UIView* container = scrollView.superview;
     CGRect keyboardFrame = cursorKeyboardFrame;
     CGFloat occlusion = 0;
-    if (container && !CGRectIsEmpty(keyboardFrame)) {
+    if (container) {
         UIScreen* screen = [PublicUtils screenForView:self];
         CGRect keyboardInContainer = [screen.coordinateSpace convertRect:keyboardFrame toCoordinateSpace:container];
         CGRect scrollFrame = scrollView.frame;
@@ -412,7 +412,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             CGFloat toolbarHeight = settings.showKeyboardToolbar ? GenericUtils.inputAccessoryBarHeight : 0;
             occlusion = MAX(occlusion, designatedSoftKeyboardHeight + toolbarHeight);
         }
-        CGFloat toolbarOcclusion = occlusion > 0 ? [self measuredKeyboardToolbarOcclusionIn:container scrollFrame:scrollFrame] : 0;
+        // A hardware keyboard may leave only the accessory bar overlapping this window.
+        CGFloat toolbarOcclusion = [self measuredKeyboardToolbarOcclusionIn:container scrollFrame:scrollFrame];
         if (toolbarOcclusion > 0) occlusion = toolbarOcclusion; // flush with the toolbar's buttons
         // small margin so the bottom of the video isn't tucked under the keyboard bar's edge
         else if (occlusion > 0) occlusion += 8;
@@ -1538,8 +1539,7 @@ static CGFloat previousRollAngle = 0;
 #if TARGET_OS_TV
     return;
 #else
-    // if (@available(iOS 13.4, *)) {
-    // cancel restriction of native touch for iOS13.3 & lower
+    if ([self handleMouseButtonEvent:BUTTON_ACTION_PRESS forTouches:touches withEvent:event]) return;
     if (touchMode == TouchModeNativeOnly) {
         [touchHandler touchesBegan:touches withEvent:event];
         return; //This is a native touch oriented fork, in pure native touch mode, this call back method deals with native touch only.
@@ -1559,13 +1559,6 @@ static CGFloat previousRollAngle = 0;
         if(touchMode == TouchModeAbsolute) [_streamFrameVC setMagnifierViewportInteractionEnabled:false];
         nonPencilTouches = [touches mutableCopy];
         [nonPencilTouches minusSet:pencilTouches];
-    }
-    
-    if ([self handleMouseButtonEvent:BUTTON_ACTION_PRESS
-                          forTouches:touches
-                           withEvent:event]) {
-        // If it's a mouse event, we're done
-        return;
     }
     
     Log(LOG_D, @"Touch down");
@@ -1650,12 +1643,16 @@ static CGFloat previousRollAngle = 0;
     
 #if !TARGET_OS_TV
     if (@available(iOS 13.4, *)) {
-        UITouch* touch = [touches anyObject];
-        if (touch.type == UITouchTypeIndirectPointer) {
-            if (@available(iOS 14.0, *)) {
-                if ([GCMouse current] != nil) {
-                    // We'll handle this with GCMouse. Do nothing here.
-                    return YES;
+        for (UITouch *touch in touches) {
+            if (touch.type != UITouchTypeIndirectPointer) continue;
+            if (localMousePointerMode == MousePointerModeVisible) {
+                // UIKit keeps the original target through a drag, even over another view.
+                if (buttonAction == BUTTON_ACTION_PRESS && touch.view != self) return YES;
+            }
+            else if (!lastMouseButtonMask) {
+                if (touchMode == TouchModeNativeOnly) return NO;
+                if (@available(iOS 14.0, *)) {
+                    if ([GCMouse current] != nil) return YES;
                 }
             }
             
@@ -1663,12 +1660,15 @@ static CGFloat previousRollAngle = 0;
             
             // iOS 14 includes the released button in the buttonMask for the release
             // event, while iOS 13 does not. Normalize that behavior here.
-            if (@available(iOS 14.0, *)) {
+            if (touch.phase == UITouchPhaseCancelled) {
+                normalizedButtonMask = 0;
+            }
+            else if (@available(iOS 14.0, *)) {
                 if (buttonAction == BUTTON_ACTION_RELEASE) {
-                    normalizedButtonMask = lastMouseButtonMask & ~event.buttonMask;
+                    normalizedButtonMask = event.buttonMask ? lastMouseButtonMask & ~event.buttonMask : 0;
                 }
                 else {
-                    normalizedButtonMask = event.buttonMask;
+                    normalizedButtonMask = lastMouseButtonMask | event.buttonMask;
                 }
             }
             else {
@@ -1711,7 +1711,7 @@ static CGFloat previousRollAngle = 0;
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
 #if !TARGET_OS_TV
     
-    if (touchMode == TouchModeNativeOnly) {
+    if (touchMode == TouchModeNativeOnly && !lastMouseButtonMask) {
         [touchHandler touchesMoved:touches withEvent:event];
         return; //This is a native touch oriented fork, in pure native touch mode, this call back method deals with native touch only.
     }
@@ -1722,7 +1722,6 @@ static CGFloat previousRollAngle = 0;
             [pencilTouches addObject:touch];
         }
         if (@available(iOS 13.4, *)) {
-            UITouch *touch = [touches anyObject];
             if (touch.type == UITouchTypeIndirectPointer) {
                 if (@available(iOS 14.0, *)) {
                     if ([GCMouse current] != nil && localMousePointerMode == MousePointerModeCaptured) {
@@ -1882,6 +1881,7 @@ static CGFloat previousRollAngle = 0;
     return;
 #else
 
+    if ([self handleMouseButtonEvent:BUTTON_ACTION_RELEASE forTouches:touches withEvent:event]) return;
     if (touchMode == TouchModeNativeOnly) {
         [touchHandler touchesEnded:touches withEvent:event];
         return; //This is a native touch oriented fork, in pure native touch mode, this call back method deals with native touch only.
@@ -1900,13 +1900,6 @@ static CGFloat previousRollAngle = 0;
         [nonPencilTouches minusSet:pencilTouches];
     }
 
-    if ([self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
-                          forTouches:nonPencilTouches ? nonPencilTouches : touches
-                           withEvent:event]) {
-        // If it's a mouse event, we're done
-        return;
-    }
-    
     Log(LOG_D, @"Touch up");
     
     hasUserInteracted = YES;
@@ -1927,6 +1920,7 @@ static CGFloat previousRollAngle = 0;
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    if ([self handleMouseButtonEvent:BUTTON_ACTION_RELEASE forTouches:touches withEvent:event]) return;
     [touchHandler touchesCancelled:touches withEvent:event];
 #if !TARGET_OS_TV
     if (touchMode == TouchModeNativeOnly) return; //This is a native touch oriented fork, in pure native touch mode, this call back method deals with native touch only.
@@ -1936,9 +1930,6 @@ static CGFloat previousRollAngle = 0;
         }
     }
 #endif
-    [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
-                      forTouches:touches
-                       withEvent:event];
 }
 
 #if !TARGET_OS_TV
@@ -1950,7 +1941,7 @@ static CGFloat previousRollAngle = 0;
 
 - (BOOL)moveCursorByDelta:(CGPoint)delta {
     RelativeTouchHandler *handler = self.trackpadViewportHandler;
-    if (!handler) return NO;
+    if (!handler.shouldHandleCapturedMouse) return NO;
     // Captured mouse counts are host pixels. moveCursorBy: expects unzoomed video points.
     StreamConfiguration *config = self.streamFrameVC.streamConfig;
     CGSize videoSize = [self getVideoAreaSize];
@@ -1965,23 +1956,52 @@ static CGFloat previousRollAngle = 0;
     return event.type == UIEventTypeTransform && self.trackpadViewportHandler != nil;
 }
 
+- (BOOL)getViewportPoint:(CGPoint *)point forTrackpadPinch:(UIPinchGestureRecognizer *)gesture {
+    UIScrollView *scrollView = (UIScrollView *)self.superview;
+    CGRect bounds = scrollView.bounds;
+    CGPoint location = [gesture locationInView:scrollView];
+    location.x -= bounds.origin.x;
+    location.y -= bounds.origin.y;
+    if (hasViewportPoint && (!isfinite(location.x) || !isfinite(location.y) ||
+                             location.x < 0 || location.x > bounds.size.width ||
+                             location.y < 0 || location.y > bounds.size.height)) {
+        location = lastViewportPoint;
+    }
+    if (!isfinite(location.x) || !isfinite(location.y)) return NO;
+    point->x = MIN(MAX(location.x, 0), bounds.size.width);
+    point->y = MIN(MAX(location.y, 0), bounds.size.height);
+    return YES;
+}
+
 - (void)trackpadPinched:(UIPinchGestureRecognizer *)gesture {
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
+            [self.trackpadViewportHandler stopFreePointerEdgePan];
             lastTrackpadPinchScale = (isfinite(gesture.scale) && gesture.scale > 0) ? gesture.scale : 1.0;
             break;
         case UIGestureRecognizerStateChanged:
             if (isfinite(gesture.scale) && gesture.scale > 0 && lastTrackpadPinchScale > 0) {
                 CGFloat ratio = gesture.scale / lastTrackpadPinchScale;
-                if ([self.trackpadViewportHandler applyTrackpadPinchWithRatio:ratio]) {
+                RelativeTouchHandler *handler = self.trackpadViewportHandler;
+                if (!handler) break;
+                BOOL visible = localMousePointerMode == MousePointerModeVisible;
+                CGPoint point = CGPointZero;
+                if (visible && ![self getViewportPoint:&point forTrackpadPinch:gesture]) break;
+                if ([handler applyTrackpadPinchWithRatio:ratio viewportPoint:point syncFreePointer:visible]) {
+                    if (visible) {
+                        lastViewportPoint = point;
+                        hasViewportPoint = YES;
+                        lastMouseX = lastMouseY = -1;
+                    }
                     lastTrackpadPinchScale = gesture.scale;
                 }
             }
             break;
         case UIGestureRecognizerStateEnded:
         case UIGestureRecognizerStateCancelled:
-            lastTrackpadPinchScale = 1.0;
-            [self.trackpadViewportHandler endTrackpadPinch];
+        case UIGestureRecognizerStateFailed:
+            lastTrackpadPinchScale = 0;
+            [self.trackpadViewportHandler stopFreePointerEdgePan];
             break;
         default:
             break;
@@ -1996,13 +2016,13 @@ static CGFloat previousRollAngle = 0;
         CGPoint point = [self convertPoint:location toView:scrollView.superview];
         point.x -= scrollView.frame.origin.x;
         point.y -= scrollView.frame.origin.y;
-        BOOL zoomed = handler.isZoomed;
-        if (zoomed && hasViewportPoint && fabs(point.x - lastViewportPoint.x) < 0.01 &&
+        BOOL canPan = handler.isZoomed || keyboardLiftedByCursorMode;
+        if (canPan && hasViewportPoint && fabs(point.x - lastViewportPoint.x) < 0.01 &&
             fabs(point.y - lastViewportPoint.y) < 0.01) return;
         lastViewportPoint = point;
         hasViewportPoint = YES;
-        if (zoomed && [handler updateFreePointerAtViewportPoint:point]) {
-            // Force the first 1x event even if it matches the pre-zoom position.
+        if (canPan && [handler updateFreePointerAtViewportPoint:point]) {
+            // Force the first event after returning to the unobstructed 1x view.
             lastMouseX = lastMouseY = -1;
             return;
         }
@@ -2087,6 +2107,7 @@ static CGFloat previousRollAngle = 0;
         default:
             // Ignore recognition failure and other states
             lastScrollTranslation = CGPointMake(0, 0);
+            scrollRemainderX = scrollRemainderY = 0;
             return;
     }
     
@@ -2100,24 +2121,25 @@ static CGFloat previousRollAngle = 0;
     if (refHeight > 0) {
         double rawDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / refHeight) * translationMultiplier * scrollSensitivity;
         if (settings.reverseMouseWheelDirection) rawDeltaY = -rawDeltaY;
-        rawDeltaY = fmax(-32767.0, fmin(32767.0, rawDeltaY));
+        rawDeltaY = fmax(-32767.0, fmin(32767.0, rawDeltaY + scrollRemainderY));
         short translationDeltaY = (short)rawDeltaY;
+        scrollRemainderY = rawDeltaY - translationDeltaY;
         if (translationDeltaY != 0) {
             LiSendHighResScrollEvent(translationDeltaY);
-            lastScrollTranslation.y = currentScrollTranslation.y;
         }
     }
 
     if (refWidth > 0) {
         double rawDeltaX = ((currentScrollTranslation.x - lastScrollTranslation.x) / refWidth) * translationMultiplier * scrollSensitivity;
         // Direction is reversed from vertical scrolling
-        double hScrollDelta = fmax(-32767.0, fmin(32767.0, -rawDeltaX));
+        double hScrollDelta = fmax(-32767.0, fmin(32767.0, -rawDeltaX + scrollRemainderX));
         short translationDeltaX = (short)hScrollDelta;
+        scrollRemainderX = hScrollDelta - translationDeltaX;
         if (translationDeltaX != 0) {
             LiSendHighResHScrollEvent(translationDeltaX);
-            lastScrollTranslation.x = currentScrollTranslation.x;
         }
     }
+    lastScrollTranslation = currentScrollTranslation;
 }
 
 - (void)mouseWheelMovedDiscrete:(UIPanGestureRecognizer *)gesture {

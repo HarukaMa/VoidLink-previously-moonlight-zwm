@@ -123,6 +123,10 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
     return gestureHandler.isZoomed;
 }
 
+- (BOOL)shouldHandleCapturedMouse {
+    return gestureHandler.shouldHandleCapturedMouse;
+}
+
 - (BOOL)updateFreePointerAtViewportPoint:(CGPoint)viewportPoint {
     return [gestureHandler updateFreePointerAtViewportPoint:viewportPoint];
 }
@@ -131,12 +135,8 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
     [gestureHandler stopFreePointerEdgePan];
 }
 
-- (BOOL)applyTrackpadPinchWithRatio:(CGFloat)ratio {
-    return [gestureHandler applyPinchWithRatio:ratio];
-}
-
-- (void)endTrackpadPinch {
-    if (!gestureHandler.isZoomed) [gestureHandler endZoom];
+- (BOOL)applyTrackpadPinchWithRatio:(CGFloat)ratio viewportPoint:(CGPoint)point syncFreePointer:(BOOL)syncFreePointer {
+    return [gestureHandler applyTrackpadPinchWithRatio:ratio viewportPoint:point syncFreePointer:syncFreePointer];
 }
 
 - (void)moveCursorByDelta:(CGPoint)delta {
@@ -195,7 +195,7 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
 - (void)reset {
     [trackpadTouchHandler reset];
     [cursorInertia stop];
-    [gestureHandler endGestureWithStartInertialScroll:NO];
+    [gestureHandler reset];
     if (quickTapDetected) LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
     quickTapDetected = false;
     quickTapTouch = nil;
@@ -208,6 +208,7 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
 }
 
 - (void)dealloc {
+    [gestureHandler stopFreePointerEdgePan];
     [trackpadTouchHandler reset];
     [cursorInertia stop];
     [streamView.streamFrameTopLayerView removeGestureRecognizer:_mouseRightClickTapRecognizer];

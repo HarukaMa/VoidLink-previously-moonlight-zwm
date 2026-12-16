@@ -26,10 +26,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, readonly) BOOL canHandleTrackpadViewportZoom;
 @property (nonatomic, readonly) BOOL isZoomed;
+@property (nonatomic, readonly) BOOL shouldHandleCapturedMouse;
 - (BOOL)updateFreePointerAtViewportPoint:(CGPoint)viewportPoint;
 - (void)stopFreePointerEdgePan;
-- (BOOL)applyTrackpadPinchWithRatio:(CGFloat)ratio;
-- (void)endTrackpadPinch;
+- (BOOL)applyTrackpadPinchWithRatio:(CGFloat)ratio viewportPoint:(CGPoint)point syncFreePointer:(BOOL)syncFreePointer;
 - (void)moveCursorByDelta:(CGPoint)delta;
 
 @end
