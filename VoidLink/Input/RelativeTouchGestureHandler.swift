@@ -628,14 +628,28 @@ import UIKit
     }
 
     private func keyboardOcclusionChanged(to newHeight: CGFloat) {
+        let oldHeight = RelativeTouchGestureHandler.keyboardOcclusion
         // Measured before the viewport shrinks, so it's what the user was looking at.
         let anchor = cursorLocation
+        let oldViewportHeight = usableViewport.height
         RelativeTouchGestureHandler.keyboardOcclusion = newHeight
-        guard canZoomViewport, scrollView != nil else { return }
+        guard canZoomViewport, let streamView = streamView, let scrollView = scrollView else { return }
         stopFreePointerEdgePan()
 
         if newHeight > 0 {
             if !cursorLocationInitialized && keyboardAnchor == nil { keyboardAnchor = anchor }
+            let delta = newHeight - oldHeight
+            if delta > 0 {
+                let videoInContent = streamView.convert(videoRect, to: scrollView)
+                let oldTrailing = videoInContent.maxY - oldViewportHeight - viewportInsets.top
+                let newTrailing = videoInContent.maxY - usableViewport.height - viewportInsets.top
+                if scrollView.contentOffset.y >= oldTrailing - 1 && newTrailing > scrollView.contentOffset.y {
+                    var offset = scrollView.contentOffset
+                    offset.y = min(offset.y + delta, newTrailing)
+                    appliedContentOffset = offset
+                    scrollView.contentOffset = offset
+                }
+            }
             followCursor(verticalOnly: true)
         } else {
             keyboardAnchor = nil
