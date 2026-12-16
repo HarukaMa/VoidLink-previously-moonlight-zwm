@@ -350,7 +350,9 @@ import UIKit
     // A zero-duration step tests whether either axis can pan without moving the viewport.
     private func edgePanOffset(for point: CGPoint, in scrollView: UIScrollView, dt: CGFloat) -> CGPoint? {
         let viewport = usableViewport
-        let margin = min(64, min(viewport.width, viewport.height) * 0.15)
+        let margin = min(80, min(viewport.width, viewport.height) * 0.18)
+        let plateau = min(16, margin * 0.25)
+        let rampWidth = max(margin - plateau, 1)
         let maxSpeed: CGFloat = 1000
         let rect = videoRect
         let scale = scrollView.zoomScale
@@ -363,10 +365,10 @@ import UIKit
             guard upper > lower else { return nil }
             let velocity: CGFloat
             if position < margin && offset > lower + 0.5 {
-                let depth = min((margin - position) / margin, 1)
+                let depth = min((margin - position) / rampWidth, 1)
                 velocity = -depth * depth * maxSpeed
             } else if position > visible - margin && offset < upper - 0.5 {
-                let depth = min((position - (visible - margin)) / margin, 1)
+                let depth = min((position - (visible - margin)) / rampWidth, 1)
                 velocity = depth * depth * maxSpeed
             } else {
                 return nil
